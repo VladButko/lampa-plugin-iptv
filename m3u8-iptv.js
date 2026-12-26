@@ -51,20 +51,65 @@
     return list;
   }
 
+  // Пробуем несколько способов загрузки: на разных телевизорах работают разные
+  function fetchText(url, ok, fail) {
+    var errors = [];
+    function viaLampa(method) {
+      return function (done, error) {
+        var net = new Lampa.Reguest();
+        net.timeout(20000);
+        net[method](url, done, function (x) {
+          error((x && x.status) || 0);
+        }, false, { dataType: 'text' });
+      };
+    }
+    function viaXhr(done, error) {
+      var x = new XMLHttpRequest();
+      x.open('GET', url, true);
+      x.timeout = 20000;
+      x.onload = function () {
+        if (x.responseText && (x.status === 200 || x.status === 0)) done(x.responseText);
+        else error(x.status);
+      };
+      x.onerror = x.ontimeout = function () { error(x.status); };
+      x.send();
+    }
+    var ways = [viaXhr, viaLampa('silent'), viaLampa('native')];
+    (function next(i) {
+      if (i >= ways.length) return fail(errors.join(', '));
+      var finished = false;
+      function error(code) {
+        if (finished) return;
+        finished = true;
+        errors.push(code);
+        next(i + 1);
+      }
+      try {
+        ways[i](function (text) {
+          if (finished) return;
+          if (String(text).indexOf('#EXT') < 0) return error('не m3u');
+          finished = true;
+          ok(String(text));
+        }, error);
+      } catch (e) { error(e.message); }
+    })(0);
+  }
+
   function load(url) {
-    var net = new Lampa.Reguest();
-    Lampa.Loading.start(function () { net.clear(); Lampa.Loading.stop(); });
-    net.timeout(20000);
-    net.native(url, function (text) {
+    var cancelled = false;
+    Lampa.Loading.start(function () { cancelled = true; Lampa.Loading.stop(); });
+    fetchText(url, function (text) {
+      if (cancelled) return;
       Lampa.Loading.stop();
-      var list = parse(String(text), url);
+      var list = parse(text, url);
       if (!list.length) return noty('В плейлисте нет каналов');
       Lampa.Storage.set(KEY_URL, url);
       showGroups(list);
-    }, function () {
+    }, function (codes) {
+      if (cancelled) return;
       Lampa.Loading.stop();
-      noty('Не удалось загрузить плейлист');
-    }, false, { dataType: 'text' });
+      noty('Не удалось загрузить плейлист (коды: ' + codes + ')');
+    });
   }
 
   // ---------- Меню ----------
@@ -197,15 +242,22 @@
         if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
           recovered = true;
           hls.recoverMediaError();
+        } else if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+          hls.destroy();
+          hls = null;
+          playNative(channel);
         } else showInfo('Ошибка канала: ' + data.details);
       });
       hls.loadSource(channel.url);
       hls.attachMedia(video);
-    } else {
-      video.onloadedmetadata = restoreAudio;
-      video.src = channel.url;
-      video.play();
-    }
+    } else playNative(channel);
+  }
+
+  function playNative(channel) {
+    video.onloadedmetadata = restoreAudio;
+    video.onerror = function () { showInfo('Канал не открылся'); };
+    video.src = channel.url;
+    video.play();
   }
 
   // ---------- Звуковые дорожки ----------
