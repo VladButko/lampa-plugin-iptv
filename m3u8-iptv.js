@@ -197,10 +197,11 @@
   // ---------- Экран с плитками ----------
 
   function fav() { return S('fav', []); }
+  function isFav(c, f) { return f.indexOf(c.name) >= 0 || f.indexOf(c.url) >= 0; }
 
   function build() {
     var names = ['Все'];
-    if (all.some(function (c) { return fav().indexOf(c.url) >= 0; })) names.push('★ Избранное');
+    if (all.some(function (c) { return isFav(c, fav()); })) names.push('★ Избранное');
     all.forEach(function (c) {
       if (c.group && names.indexOf(c.group) < 0) names.push(c.group);
     });
@@ -209,7 +210,7 @@
     var g = groups[group], f = fav();
     shown = all.filter(function (c) {
       if (g === 'Все') return true;
-      return g === '★ Избранное' ? f.indexOf(c.url) >= 0 : c.group === g;
+      return g === '★ Избранное' ? isFav(c, f) : c.group === g;
     });
     pos = Math.max(0, Math.min(pos, shown.length - 1));
     reset();
@@ -543,7 +544,7 @@
   }
 
   function restoreAudio() {
-    var saved = Lampa.Storage.get('m3u8_iptv_audio', {})[playList[playing].url];
+    var all_ = Lampa.Storage.get('m3u8_iptv_audio', {}), c = playList[playing], saved = all_[c.name] || all_[c.url];
     tracks().forEach(function (t) { if (t.key === saved) setAudio(t.index); });
   }
 
@@ -555,7 +556,7 @@
     }), function (a) {
       setAudio(a.track.index);
       var saved = Lampa.Storage.get('m3u8_iptv_audio', {});
-      saved[playList[playing].url] = a.track.key;
+      saved[playList[playing].name] = a.track.key;
       Lampa.Storage.set('m3u8_iptv_audio', saved);
       toPlayer();
       info('звук: ' + a.track.name);
@@ -608,12 +609,14 @@
   }
 
   function menu() {
-    var url = playList[playing].url, is = fav().indexOf(url) >= 0;
+    var c = playList[playing], is = isFav(c, fav());
     select('Меню', [{ title: 'Список каналов', act: channelMenu }, { title: 'Звуковая дорожка', act: audioMenu },
       { title: is ? 'Убрать из избранного' : 'Добавить в избранное', act: function () {
         var f = fav();
-        if (is) f.splice(f.indexOf(url), 1); else f.push(url);
+        if (is) f = f.filter(function (k) { return k !== c.name && k !== c.url; });
+        else f.push(c.name);
         W('fav', f);
+        info(is ? 'убран из избранного' : 'добавлен в избранное');
       } }, { title: 'Закрыть плеер', act: closePlayer }], function (a) { toPlayer(); a.act(); }, toPlayer);
   }
 
