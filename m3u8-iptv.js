@@ -1,352 +1,561 @@
 (function () {
   'use strict';
-
   if (window.m3u8_iptv_ready) return;
   window.m3u8_iptv_ready = true;
 
-  var HLS_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js';
-  var KEY_URL = 'm3u8_iptv_url';
-  var KEY_AUDIO = 'm3u8_iptv_audio';
+  var CDN = 'https://cdn.jsdelivr.net/npm/';
+  var COLS = 6, ROWS = 2;
+  var S = function (k, d) { return Lampa.Storage.get('m3u8_' + k, d); };
+  var W = function (k, v) { Lampa.Storage.set('m3u8_' + k, v); };
 
-  var channels = [], current = 0, listName = '';
-  var hls = null, box = null, video = null, info = null, infoTimer = null;
-  var returnTo = 'content';
+  var lists = [], active = 0, all = [], groups = [], group = 0, shown = [];
+  var zone = 'grid', pos = 0, topPos = 0, firstRow = 0, opened = false;
+  var epg = {}, epgNote = 'Нет программы', status = {}, queue = [], running = 0, checks = [];
+  var root, head, grid, player, video, panel, panelTimer, ticker, hls, playing = -1, playList = [], returnTo = 'content', loadId = 0;
 
-  function noty(text) { Lampa.Noty.show(text); }
+  function noty(t) { Lampa.Noty.show(t); }
+  function el(tag, cls, parent, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function script(src, done) {
+    var s = el('script', '', document.head);
+    s.onload = s.onerror = done;
+    s.src = src;
+  }
 
-  // ---------- Плейлист ----------
+  var CSS = '.fb{position:fixed;left:0;top:0;width:100%;height:100%;z-index:40;background:#1d1f20;color:#fff;overflow:hidden;font-size:1.15vw}' +
+    '.fb-head{display:flex;flex-wrap:nowrap;overflow:hidden;padding:1.5vw 2vw;height:6vw;box-sizing:border-box}' +
+    '.fb-tab{flex-shrink:0;padding:.6em 1.2em;margin-right:.5em;border-radius:2em;background:rgba(255,255,255,.08);white-space:nowrap}' +
+    '.fb-tab.on{background:rgba(255,255,255,.28)}.fb-tab.focus{background:#fff;color:#000}' +
+    '.fb-grid{display:flex;flex-wrap:wrap;padding:0 2vw}' +
+    '.fb-tile{width:14vw;margin:0 1vw 1.2vw 0}' +
+    '.fb-logo{width:14vw;height:14vw;box-sizing:border-box;border:.35vw solid #3a3d3f;border-radius:1.2vw;background:#2b2e30;display:flex;align-items:center;justify-content:center;font-size:3.5vw;overflow:hidden}' +
+    '.fb-logo img{max-width:80%;max-height:80%}' +
+    '.fb-logo.ok{border-color:#2ecc57}.fb-logo.off{border-color:#888}' +
+    '.fb-tile.focus .fb-logo{box-shadow:0 0 0 .35vw #fff;transform:scale(1.04)}' +
+    '.fb-name,.fb-now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.35em}.fb-now{opacity:.6;font-size:.9em}' +
+    '.fb-bar{height:.25vw;background:rgba(255,255,255,.15);margin-top:.35em}.fb-bar i{display:block;height:100%;background:#fff}' +
+    '.fb-player{position:fixed;left:0;top:0;width:100%;height:100%;z-index:41;background:#000}.fb-player video{width:100%;height:100%}' +
+    '.fb-panel{position:absolute;left:3vw;right:3vw;bottom:2vw;padding:1.5vw 2vw;border-radius:1vw;background:rgba(20,20,20,.85);font-size:1.4vw;line-height:1.6}';
+
+  // ---------- Загрузка ----------
+
+  function fetch(url, type, ok, fail) {
+    var x = new XMLHttpRequest();
+    x.open('GET', url, true);
+    x.timeout = 60000;
+    if (type) x.responseType = type;
+    x.onload = function () {
+      if (x.status === 200 || x.status === 0) ok(type ? x.response : x.responseText);
+      else fail(x.status);
+    };
+    x.onerror = x.ontimeout = function () { fail(x.status); };
+    x.send();
+  }
+
+  function fetchText(url, ok, fail) {
+    function lampa(method, next) {
+      var net = new Lampa.Reguest();
+      net.timeout(20000);
+      net[method](url, function (t) { ok(String(t)); }, function (x) { next((x && x.status) || 0); }, false, { dataType: 'text' });
+    }
+    fetch(url, '', ok, function () {
+      lampa('silent', function () { lampa('native', fail); });
+    });
+  }
 
   function absolute(link, base) {
     try { return new URL(link, base).href; } catch (e) { return link; }
   }
 
   function parse(text, base) {
-    // Если это сам поток, а не список каналов
-    if (/#EXT-X-(STREAM-INF|TARGETDURATION)/.test(text)) {
-      return [{ name: 'Поток', group: '', url: base }];
+    var head = (text.match(/#EXTM3U[^\n]*/) || [''])[0];
+    var guide = head.match(/(?:url-tvg|x-tvg-url)="([^",]+)/);
+    var out = [], item = null;
+    if (/#EXT-X-(STREAM-INF|TARGETDURATION)/.test(text)) return { channels: [{ name: 'Поток', group: '', url: base }] };
+    function attr(line, name) {
+      var m = line.match(new RegExp(name + '="([^"]*)"'));
+      return m ? m[1] : '';
     }
-    var list = [], item = null;
     text.split(/\r?\n/).forEach(function (line) {
       line = line.trim();
-      if (!line) return;
       if (line.indexOf('#EXTINF') === 0) {
-        var group = line.match(/group-title="([^"]*)"/);
-        var name = line.replace(/"[^"]*"/g, '""');
-        var comma = name.indexOf(',');
+        var clean = line.replace(/"[^"]*"/g, '""');
         item = {
-          name: comma >= 0 ? name.slice(comma + 1).trim() : 'Канал',
-          group: group ? group[1] : ''
+          name: clean.slice(clean.indexOf(',') + 1).trim() || 'Канал',
+          group: attr(line, 'group-title'),
+          logo: attr(line, 'tvg-logo'),
+          id: attr(line, 'tvg-id')
         };
       } else if (line.indexOf('#EXTGRP:') === 0) {
         if (item) item.group = line.slice(8).trim();
-      } else if (line.charAt(0) !== '#') {
-        list.push({
-          name: item ? item.name : 'Канал ' + (list.length + 1),
-          group: item ? item.group : '',
-          url: absolute(line.split('|')[0], base)
-        });
+      } else if (line && line.charAt(0) !== '#') {
+        var c = item || { name: 'Канал ' + (out.length + 1), group: '' };
+        c.url = absolute(line.split('|')[0], base);
+        if (c.logo) c.logo = absolute(c.logo, base);
+        out.push(c);
         item = null;
       }
     });
-    return list;
+    return { channels: out, guide: guide ? guide[1] : '' };
   }
 
-  // Пробуем несколько способов загрузки: на разных телевизорах работают разные
-  function fetchText(url, ok, fail) {
-    var errors = [];
-    function viaLampa(method) {
-      return function (done, error) {
-        var net = new Lampa.Reguest();
-        net.timeout(20000);
-        net[method](url, done, function (x) {
-          error((x && x.status) || 0);
-        }, false, { dataType: 'text' });
-      };
-    }
-    function viaXhr(done, error) {
-      var x = new XMLHttpRequest();
-      x.open('GET', url, true);
-      x.timeout = 20000;
-      x.onload = function () {
-        if (x.responseText && (x.status === 200 || x.status === 0)) done(x.responseText);
-        else error(x.status);
-      };
-      x.onerror = x.ontimeout = function () { error(x.status); };
-      x.send();
-    }
-    var ways = [viaXhr, viaLampa('silent'), viaLampa('native')];
-    (function next(i) {
-      if (i >= ways.length) return fail(errors.join(', '));
-      var finished = false;
-      function error(code) {
-        if (finished) return;
-        finished = true;
-        errors.push(code);
-        next(i + 1);
+  function loadList() {
+    var list = lists[active], id = ++loadId;
+    all = []; epg = {}; status = {}; queue = []; group = 0; pos = 0; firstRow = 0;
+    build();
+    noty('Загружаю: ' + list.name);
+    fetchText(list.url, function (text) {
+      if (id !== loadId || !opened) return;
+      var data = parse(text, list.url);
+      all = data.channels;
+      if (!all.length) noty('В плейлисте нет каналов');
+      build();
+      loadGuide(list.guide || data.guide, id);
+    }, function (code) {
+      if (id === loadId) noty('Не удалось загрузить плейлист (код ' + code + ')');
+    });
+  }
+
+  // ---------- Программа передач (XMLTV) ----------
+
+  function xmlTime(s) {
+    var m = s.match(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)?\s*([+-])?(\d\d)?(\d\d)?/);
+    if (!m) return 0;
+    var t = Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+    if (m[7]) t -= (m[7] === '+' ? 1 : -1) * (m[8] * 60 + +m[9]) * 60000;
+    return t;
+  }
+
+  function unxml(s) {
+    return s.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  }
+
+  function loadGuide(url, id) {
+    epgNote = 'Нет программы';
+    if (!url) return;
+    epgNote = 'Загрузка программы…';
+    function fail() { epgNote = 'Нет программы'; render(); }
+    fetch(url, 'arraybuffer', function (buffer) {
+      var bytes = new Uint8Array(buffer);
+      function read(data) {
+        if (id !== loadId) return;
+        try { readGuide(new TextDecoder('utf-8').decode(data)); render(); } catch (e) { fail(); }
       }
+      if (bytes[0] !== 31 || bytes[1] !== 139) return read(bytes);
+      script(CDN + 'pako@2.1.0/dist/pako_inflate.min.js', function () {
+        try { read(window.pako.inflate(bytes)); } catch (e) { fail(); }
+      });
+    }, fail);
+  }
+
+  function readGuide(xml) {
+    var names = {}, wanted = {}, m, now = Date.now();
+    var re = /<channel\s[^>]*id="([^"]*)"[^>]*>([\s\S]*?)<\/channel>/g;
+    while ((m = re.exec(xml))) {
+      (m[2].match(/<display-name[^>]*>[^<]*/g) || []).forEach(function (n) {
+        names[unxml(n.replace(/<[^>]*>/, '')).toLowerCase().trim()] = m[1];
+      });
+    }
+    all.forEach(function (c) {
+      c.epg = c.id || names[c.name.toLowerCase()] || '';
+      if (c.epg) wanted[c.epg] = true;
+    });
+    re = /<programme\s([^>]*)>([\s\S]*?)<\/programme>/g;
+    while ((m = re.exec(xml))) {
+      var ch = (m[1].match(/channel="([^"]*)"/) || [])[1];
+      if (!wanted[ch]) continue;
+      var start = xmlTime((m[1].match(/start="([^"]*)"/) || ['', ''])[1]);
+      var stop = xmlTime((m[1].match(/stop="([^"]*)"/) || ['', ''])[1]);
+      if (stop < now || start > now + 43200000) continue;
+      var title = m[2].match(/<title[^>]*>([\s\S]*?)<\/title>/);
+      (epg[ch] = epg[ch] || []).push({ start: start, stop: stop, title: title ? unxml(title[1]) : '' });
+    }
+    Object.keys(epg).forEach(function (k) { epg[k].sort(function (a, b) { return a.start - b.start; }); });
+    epgNote = 'Нет программы';
+  }
+
+  function programs(c) {
+    var now = Date.now();
+    return (epg[c.epg] || []).filter(function (p) { return p.stop > now; });
+  }
+
+  // ---------- Экран с плитками ----------
+
+  function fav() { return S('fav', []); }
+
+  function build() {
+    var names = ['Все'];
+    if (all.some(function (c) { return fav().indexOf(c.url) >= 0; })) names.push('★ Избранное');
+    all.forEach(function (c) {
+      if (c.group && names.indexOf(c.group) < 0) names.push(c.group);
+    });
+    groups = names;
+    if (group >= groups.length) group = 0;
+    var g = groups[group], f = fav();
+    shown = all.filter(function (c) {
+      if (g === 'Все') return true;
+      return g === '★ Избранное' ? f.indexOf(c.url) >= 0 : c.group === g;
+    });
+    pos = Math.max(0, Math.min(pos, shown.length - 1));
+    render();
+  }
+
+  function render() {
+    if (!opened) return;
+    head.innerHTML = '';
+    var tabs = ['☰ ' + lists[active].name].concat(groups), row = Math.floor(pos / COLS);
+    var from = zone === 'top' ? Math.max(0, topPos - 3) : Math.max(0, group - 2);
+    tabs.forEach(function (name, i) {
+      if (i && i < from) return;
+      var tab = el('div', 'fb-tab' + (i === group + 1 ? ' on' : '') + (zone === 'top' && i === topPos ? ' focus' : ''), head, name);
+      tab.onclick = function () { topPos = i; zone = 'top'; press(); };
+    });
+
+    if (row < firstRow) firstRow = row;
+    if (row >= firstRow + ROWS) firstRow = row - ROWS + 1;
+    grid.innerHTML = '';
+    queue = [];
+    shown.slice(firstRow * COLS, (firstRow + ROWS) * COLS).forEach(function (c, n) {
+      var i = firstRow * COLS + n;
+      var tile = el('div', 'fb-tile' + (zone === 'grid' && i === pos ? ' focus' : ''), grid);
+      var logo = el('div', 'fb-logo ' + state(c), tile);
+      var letters = c.name.slice(0, 2).toUpperCase();
+      if (c.logo) {
+        var img = el('img', '', logo);
+        img.onerror = function () { logo.textContent = letters; };
+        img.src = c.logo;
+      } else logo.textContent = letters;
+      el('div', 'fb-name', tile, c.name);
+      var now = programs(c)[0];
+      if (now && now.start <= Date.now()) {
+        el('div', 'fb-now', tile, now.title);
+        el('i', '', el('div', 'fb-bar', tile)).style.width = (Date.now() - now.start) / (now.stop - now.start) * 100 + '%';
+      } else el('div', 'fb-now', tile, epgNote);
+      tile.onclick = function () { pos = i; zone = 'grid'; press(); };
+      var s = status[c.url];
+      if (!s || Date.now() - s.time > 300000) queue.push({ c: c, logo: logo });
+    });
+    check();
+  }
+
+  // ---------- Статус каналов ----------
+
+  function state(c) {
+    var s = status[c.url];
+    return !s ? '' : s.ok ? 'ok' : 'off';
+  }
+
+  function check() {
+    while (opened && !player && running < 2 && queue.length) (function (job) {
+      var x = new XMLHttpRequest(), done = false;
+      running++;
+      function finish(ok) {
+        if (done) return;
+        done = true;
+        running--;
+        checks.splice(checks.indexOf(x), 1);
+        if (ok !== null) {
+          status[job.c.url] = { ok: ok, time: Date.now() };
+          job.logo.className = 'fb-logo ' + state(job.c);
+        }
+        x.abort();
+        check();
+      }
+      x.onreadystatechange = function () {
+        // Достаточно ответа сервера, поток не скачиваем
+        if (x.readyState === 2 && x.status) finish(x.status < 400);
+      };
+      // Код 0 может означать запрет CORS у рабочего канала, поэтому цвет не меняем
+      x.onerror = function () { finish(null); };
+      x.ontimeout = function () { finish(false); };
+      checks.push(x);
       try {
-        ways[i](function (text) {
-          if (finished) return;
-          if (String(text).indexOf('#EXT') < 0) return error('не m3u');
-          finished = true;
-          ok(String(text));
-        }, error);
-      } catch (e) { error(e.message); }
-    })(0);
+        x.open('GET', job.c.url, true);
+        x.timeout = 8000;
+        x.send();
+      } catch (e) { finish(null); }
+    })(queue.shift());
   }
 
-  function load(url) {
-    var cancelled = false;
-    Lampa.Loading.start(function () { cancelled = true; Lampa.Loading.stop(); });
-    fetchText(url, function (text) {
-      if (cancelled) return;
-      Lampa.Loading.stop();
-      var list = parse(text, url);
-      if (!list.length) return noty('В плейлисте нет каналов');
-      Lampa.Storage.set(KEY_URL, url);
-      showGroups(list);
-    }, function (codes) {
-      if (cancelled) return;
-      Lampa.Loading.stop();
-      noty('Не удалось загрузить плейлист (коды: ' + codes + ')');
+  // ---------- Управление ----------
+
+  function focusScreen() { Lampa.Controller.toggle('fb_screen'); }
+  function hide(on) { if (root) root.style.display = on ? 'none' : ''; }
+
+  function move(dx, dy) {
+    if (zone === 'top') {
+      if (dy > 0 && shown.length) zone = 'grid';
+      topPos = Math.max(0, Math.min(groups.length, topPos + dx));
+      // Группа переключается сразу при наведении
+      if (dx && topPos) { group = topPos - 1; pos = 0; firstRow = 0; return build(); }
+    } else if (dy < 0 && pos < COLS) {
+      zone = 'top';
+      topPos = group + 1;
+    } else pos = Math.max(0, Math.min(shown.length - 1, pos + dx + dy * COLS));
+    render();
+  }
+
+  function press() {
+    if (zone === 'grid') {
+      if (shown[pos]) openPlayer(pos);
+    } else if (!topPos) playlists();
+    else { group = topPos - 1; pos = 0; firstRow = 0; build(); }
+  }
+
+  function select(title, items, onSelect, back) {
+    Lampa.Select.show({ title: title, items: items, onSelect: onSelect, onBack: back });
+  }
+
+  // ---------- Плейлисты ----------
+
+  function input(title, value, done) {
+    hide(true);
+    Lampa.Input.edit({ title: title, value: value, free: true, nosave: true }, function (v) {
+      hide(false);
+      focusScreen();
+      done((v || '').trim());
     });
   }
 
-  // ---------- Меню ----------
+  function save() { W('lists', lists); W('active', active); }
 
-  function select(title, items, onSelect, onBack) {
-    Lampa.Select.show({ title: title, items: items, onSelect: onSelect, onBack: onBack });
-  }
-
-  function toContent() { Lampa.Controller.toggle(returnTo); }
-
-  function askUrl() {
-    Lampa.Input.edit({
-      title: 'Ссылка на m3u8',
-      value: Lampa.Storage.get(KEY_URL, ''),
-      free: true,
-      nosave: true
-    }, function (value) {
-      toContent();
-      value = (value || '').trim();
-      if (value) load(value);
+  function addList() {
+    input('Ссылка на плейлист', '', function (url) {
+      if (!url) { if (!lists.length) close(); return; }
+      input('Название плейлиста', 'Плейлист ' + (lists.length + 1), function (name) {
+        lists.push({ name: name || 'Плейлист ' + (lists.length + 1), url: url });
+        active = lists.length - 1;
+        save();
+        loadList();
+      });
     });
   }
 
-  function openMain() {
-    returnTo = Lampa.Controller.enabled().name;
-    var saved = Lampa.Storage.get(KEY_URL, '');
-    if (!saved) return askUrl();
-    select('IPTV m3u8', [
-      { title: 'Открыть плейлист', action: 'open' },
-      { title: 'Изменить ссылку', action: 'edit' }
-    ], function (a) {
-      toContent();
-      if (a.action === 'open') load(saved);
-      else askUrl();
-    }, toContent);
-  }
-
-  function showGroups(list) {
-    var names = [];
-    list.forEach(function (c) {
-      var g = c.group || 'Без группы';
-      if (names.indexOf(g) < 0) names.push(g);
-    });
-    if (names.length < 2) return showChannels(list, 'Каналы', toContent);
-
-    select('Группы', names.map(function (n) { return { title: n }; }), function (a) {
-      var part = list.filter(function (c) { return (c.group || 'Без группы') === a.title; });
-      showChannels(part, a.title, function () { showGroups(list); });
-    }, toContent);
-  }
-
-  function showChannels(list, title, back) {
-    select(title, list.map(function (c, i) { return { title: c.name, index: i }; }), function (a) {
-      channels = list;
-      listName = title;
-      openPlayer(a.index);
-    }, back);
+  function playlists() {
+    var items = lists.map(function (l, i) { return { title: (i === active ? '✓ ' : '') + l.name, index: i }; });
+    items.push({ title: '+ Добавить плейлист', act: 'add' }, { title: 'Ссылка на программу передач', act: 'guide' },
+      { title: 'Обновить текущий', act: 'reload' }, { title: 'Удалить текущий', act: 'delete' });
+    select('Плейлисты', items, function (a) {
+      focusScreen();
+      if (a.act === 'add') return addList();
+      if (a.act === 'guide') return input('Ссылка XMLTV', lists[active].guide || '', function (v) {
+        lists[active].guide = v;
+        save();
+        loadList();
+      });
+      if (a.act === 'delete') return select('Удалить «' + lists[active].name + '»?', [{ title: 'Нет' }, { title: 'Да', yes: true }], function (b) {
+        focusScreen();
+        if (!b.yes) return;
+        lists.splice(active, 1);
+        active = 0;
+        save();
+        if (lists.length) loadList(); else close();
+      }, focusScreen);
+      if (a.act !== 'reload') active = a.index;
+      save();
+      loadList();
+    }, focusScreen);
   }
 
   // ---------- Плеер ----------
 
-  function withHls(done) {
-    if (window.Hls) return done();
-    var script = document.createElement('script');
-    script.src = HLS_URL;
-    script.onload = done;
-    script.onerror = done;
-    document.head.appendChild(script);
+  function toPlayer() { Lampa.Controller.toggle('fb_player'); }
+
+  function time(t) {
+    var d = new Date(t);
+    return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
   }
 
-  function showInfo(text) {
-    info.textContent = text;
-    info.style.display = 'block';
-    clearTimeout(infoTimer);
-    infoTimer = setTimeout(function () { info.style.display = 'none'; }, 4000);
+  function info(message) {
+    var c = playList[playing], p = programs(c);
+    panel.innerHTML = '';
+    el('div', '', panel, c.name + (message ? '  •  ' + message : ''));
+    if (p.length) p.slice(0, 3).forEach(function (x) { el('div', '', panel, time(x.start) + '  ' + x.title); });
+    else el('div', '', panel, epgNote);
+    el('div', 'fb-now', panel, '▲▼ канал   ◀ список   ▶ звук   OK ещё раз: меню');
+    panel.style.display = '';
+    clearTimeout(panelTimer);
+    panelTimer = setTimeout(function () { panel.style.display = 'none'; }, 5000);
   }
 
   function openPlayer(index) {
-    withHls(function () {
-      box = document.createElement('div');
-      box.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;background:#000;z-index:40';
-      video = document.createElement('video');
-      video.style.cssText = 'width:100%;height:100%';
-      video.autoplay = true;
+    checks.slice().forEach(function (x) { x.abort(); });
+    checks = []; running = 0; queue = [];
+    playList = shown;
+    function start() {
+      if (!opened || player) return;
+      player = el('div', 'fb-player', document.body);
+      video = el('video', '', player);
       video.setAttribute('playsinline', '');
-      info = document.createElement('div');
-      info.style.cssText = 'position:absolute;left:2em;bottom:2em;padding:0.8em 1.2em;background:rgba(0,0,0,0.75);color:#fff;border-radius:0.5em;font-size:1.3em';
-      box.appendChild(video);
-      box.appendChild(info);
-      box.addEventListener('click', playerMenu);
-      document.body.appendChild(box);
-
-      Lampa.Controller.add('m3u8_player', {
-        toggle: function () {},
-        up: function () { play(current + 1); },
-        down: function () { play(current - 1); },
-        left: audioMenu,
-        right: audioMenu,
-        enter: playerMenu,
-        back: closePlayer
-      });
-      Lampa.Controller.toggle('m3u8_player');
+      panel = el('div', 'fb-panel', player);
+      player.onclick = menu;
+      toPlayer();
       play(index);
-    });
+    }
+    if (window.Hls) start(); else script(CDN + 'hls.js@1.5.20/dist/hls.min.js', start);
   }
 
   function stop() {
     if (hls) { hls.destroy(); hls = null; }
-    if (video) {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    }
+    if (video) { video.onerror = null; video.pause(); video.removeAttribute('src'); video.load(); }
   }
+
+  function mark(c, ok) { status[c.url] = { ok: ok, time: Date.now() }; }
 
   function play(index) {
-    if (!channels.length) return;
-    current = (index + channels.length) % channels.length;
-    var channel = channels[current];
+    playing = (index + playList.length) % playList.length;
+    var c = playList[playing], recovered = false;
     stop();
-    showInfo((current + 1) + '. ' + channel.name + '  •  ◀ ▶ звук, OK меню');
-
-    if (window.Hls && window.Hls.isSupported()) {
-      var recovered = false;
-      hls = new window.Hls();
-      hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, restoreAudio);
-      hls.on(window.Hls.Events.MANIFEST_PARSED, function () { video.play(); });
-      hls.on(window.Hls.Events.ERROR, function (e, data) {
-        if (!data.fatal) return;
-        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
-          recovered = true;
-          hls.recoverMediaError();
-        } else if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.destroy();
-          hls = null;
-          playNative(channel);
-        } else showInfo('Ошибка канала: ' + data.details);
-      });
-      hls.loadSource(channel.url);
-      hls.attachMedia(video);
-    } else playNative(channel);
+    info();
+    video.onplaying = function () { mark(c, true); };
+    video.onloadedmetadata = restoreAudio;
+    if (!window.Hls || !window.Hls.isSupported()) return native(c);
+    hls = new window.Hls();
+    hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, restoreAudio);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, function () { video.play(); });
+    hls.on(window.Hls.Events.ERROR, function (e, data) {
+      if (!data.fatal) return;
+      if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
+        recovered = true;
+        return hls.recoverMediaError();
+      }
+      hls.destroy();
+      hls = null;
+      native(c);
+    });
+    hls.loadSource(c.url);
+    hls.attachMedia(video);
   }
 
-  function playNative(channel) {
-    video.onloadedmetadata = restoreAudio;
-    video.onerror = function () { showInfo('Канал не открылся'); };
-    video.src = channel.url;
+  function native(c) {
+    video.onerror = function () { mark(c, false); info('канал не открылся'); };
+    video.src = c.url;
     video.play();
   }
 
-  // ---------- Звуковые дорожки ----------
-
   function tracks() {
-    var result = [], source = hls ? hls.audioTracks : video.audioTracks;
-    if (!source) return result;
-    for (var i = 0; i < source.length; i++) {
-      var t = source[i];
-      result.push({
-        index: i,
-        name: t.name || t.label || t.lang || t.language || 'Дорожка ' + (i + 1),
-        lang: t.lang || t.language || '',
-        active: hls ? hls.audioTrack === i : !!t.enabled
-      });
-    }
-    return result;
-  }
-
-  function setAudio(index) {
-    if (hls) hls.audioTrack = index;
-    else for (var i = 0; i < video.audioTracks.length; i++) video.audioTracks[i].enabled = i === index;
-  }
-
-  // Выбранная дорожка запоминается для каждого канала
-  function restoreAudio() {
-    var saved = Lampa.Storage.get(KEY_AUDIO, {})[channels[current].url];
-    if (!saved) return;
-    tracks().some(function (t) {
-      if (t.name + '|' + t.lang !== saved) return false;
-      setAudio(t.index);
-      return true;
+    var src = (hls ? hls.audioTracks : video.audioTracks) || [], out = [];
+    for (var i = 0; i < src.length; i++) out.push({
+      index: i,
+      key: (src[i].name || src[i].label || '') + '|' + (src[i].lang || src[i].language || ''),
+      name: src[i].name || src[i].label || src[i].lang || src[i].language || 'Дорожка ' + (i + 1),
+      on: hls ? hls.audioTrack === i : !!src[i].enabled
     });
+    return out;
   }
 
-  function backToPlayer() { Lampa.Controller.toggle('m3u8_player'); }
+  function setAudio(i) {
+    if (hls) hls.audioTrack = i;
+    else for (var n = 0; n < video.audioTracks.length; n++) video.audioTracks[n].enabled = n === i;
+  }
+
+  function restoreAudio() {
+    var saved = Lampa.Storage.get('m3u8_iptv_audio', {})[playList[playing].url];
+    tracks().forEach(function (t) { if (t.key === saved) setAudio(t.index); });
+  }
 
   function audioMenu() {
     var list = tracks();
-    if (list.length < 2) return showInfo('Плеер видит только одну звуковую дорожку');
-
+    if (list.length < 2) return info('одна звуковая дорожка');
     select('Звуковая дорожка', list.map(function (t) {
-      return { title: (t.active ? '✓ ' : '') + t.name, track: t };
+      return { title: (t.on ? '✓ ' : '') + t.name, track: t };
     }), function (a) {
       setAudio(a.track.index);
-      var saved = Lampa.Storage.get(KEY_AUDIO, {});
-      saved[channels[current].url] = a.track.name + '|' + a.track.lang;
-      Lampa.Storage.set(KEY_AUDIO, saved);
-      backToPlayer();
-      showInfo('Звук: ' + a.track.name);
-    }, backToPlayer);
+      var saved = Lampa.Storage.get('m3u8_iptv_audio', {});
+      saved[playList[playing].url] = a.track.key;
+      Lampa.Storage.set('m3u8_iptv_audio', saved);
+      toPlayer();
+      info('звук: ' + a.track.name);
+    }, toPlayer);
   }
 
-  function playerMenu() {
-    select(listName, [
-      { title: 'Звуковая дорожка', action: 'audio' },
-      { title: 'Следующий канал', action: 'next' },
-      { title: 'Предыдущий канал', action: 'prev' },
-      { title: 'Закрыть плеер', action: 'close' }
-    ], function (a) {
-      backToPlayer();
-      if (a.action === 'audio') audioMenu();
-      if (a.action === 'next') play(current + 1);
-      if (a.action === 'prev') play(current - 1);
-      if (a.action === 'close') closePlayer();
-    }, backToPlayer);
+  function channelMenu() {
+    select('Каналы', playList.map(function (c, i) {
+      return { title: (i === playing ? '✓ ' : '') + c.name, subtitle: (programs(c)[0] || {}).title, index: i };
+    }), function (a) { toPlayer(); play(a.index); }, toPlayer);
+  }
+
+  function menu() {
+    var url = playList[playing].url, is = fav().indexOf(url) >= 0;
+    select('Меню', [{ title: 'Список каналов', act: channelMenu }, { title: 'Звуковая дорожка', act: audioMenu },
+      { title: is ? 'Убрать из избранного' : 'Добавить в избранное', act: function () {
+        var f = fav();
+        if (is) f.splice(f.indexOf(url), 1); else f.push(url);
+        W('fav', f);
+      } }, { title: 'Закрыть плеер', act: closePlayer }], function (a) { toPlayer(); a.act(); }, toPlayer);
   }
 
   function closePlayer() {
     stop();
-    clearTimeout(infoTimer);
-    if (box) box.remove();
-    box = video = null;
-    toContent();
+    clearTimeout(panelTimer);
+    player.remove();
+    player = video = null;
+    focusScreen();
+    build();
   }
 
-  // ---------- Пункт в боковом меню ----------
+  // ---------- Открытие и закрытие ----------
+
+  function open() {
+    returnTo = Lampa.Controller.enabled().name;
+    opened = true;
+    root = el('div', 'fb', document.body);
+    head = el('div', 'fb-head', root);
+    grid = el('div', 'fb-grid', root);
+    zone = 'grid';
+    Lampa.Controller.add('fb_screen', {
+      toggle: function () {},
+      left: function () { move(-1, 0); }, right: function () { move(1, 0); },
+      up: function () { move(0, -1); }, down: function () { move(0, 1); },
+      enter: press, back: close
+    });
+    Lampa.Controller.add('fb_player', {
+      toggle: function () {},
+      up: function () { play(playing + 1); }, down: function () { play(playing - 1); },
+      left: channelMenu, right: audioMenu,
+      enter: function () { if (panel.style.display === 'none') info(); else menu(); },
+      back: closePlayer
+    });
+    focusScreen();
+    ticker = setInterval(function () { if (!player) render(); }, 60000);
+
+    lists = S('lists', []);
+    if (!lists.length) {
+      var old = S('iptv_url', '');
+      if (old) lists = [{ name: 'Плейлист 1', url: old }];
+    }
+    active = Math.min(S('active', 0), Math.max(0, lists.length - 1));
+    if (lists.length) { save(); loadList(); } else addList();
+  }
+
+  function close() {
+    opened = false;
+    loadId++;
+    clearInterval(ticker);
+    checks.slice().forEach(function (x) { x.abort(); });
+    checks = []; running = 0; queue = [];
+    root.remove();
+    root = null;
+    Lampa.Controller.toggle(returnTo);
+  }
 
   function addMenu() {
+    el('style', '', document.head, CSS);
     var button = $('<li class="menu__item selector"><div class="menu__ico">' +
-      '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-      '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>' +
-      '</div><div class="menu__text">IPTV m3u8</div></li>');
-    button.on('hover:enter', openMain);
+      '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">' +
+      '<circle cx="12" cy="12" r="10"/><path d="M12 8l4 3-1.5 4.500h-5L8 11z" fill="currentColor"/>' +
+      '<path d="M12 8V2M16 11l5.500-2M14.500 15.500l3 4.500M9.500 15.500l-3 4.500M8 11L2.500 9"/></svg>' +
+      '</div><div class="menu__text">Футбол</div></li>');
+    button.on('hover:enter', open);
     $('.menu .menu__list').eq(0).append(button);
   }
 
   if (window.appready) addMenu();
-  else Lampa.Listener.follow('app', function (e) {
-    if (e.type === 'ready') addMenu();
-  });
+  else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') addMenu(); });
 })();
