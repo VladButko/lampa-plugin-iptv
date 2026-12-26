@@ -29,8 +29,9 @@
   }
 
   var CSS = '.fb{position:fixed;left:0;top:0;width:100%;height:100%;z-index:40;background:#1d1f20;color:#fff;overflow:hidden;font-size:1.15vw}' +
-    '.fb-head{display:flex;flex-wrap:nowrap;overflow:hidden;padding:1.5vw 2vw;height:6vw;box-sizing:border-box}' +
-    '.fb-tab{flex-shrink:0;padding:.6em 1.2em;margin-right:.5em;border-radius:2em;background:rgba(255,255,255,.08);white-space:nowrap}' +
+    '.fb-head{display:flex;align-items:flex-start;flex-wrap:nowrap;overflow:hidden;padding:1.5vw 2vw;height:6vw;box-sizing:border-box}' +
+    '.fb-tab svg{display:block;flex-shrink:0;width:1em;height:1em;margin-right:.5em}' +
+    '.fb-tab{display:flex;align-items:center;flex-shrink:0;padding:.6em 1.2em;margin-right:.5em;border-radius:2em;background:rgba(255,255,255,.08);white-space:nowrap}' +
     '.fb-tab.on{background:rgba(255,255,255,.28)}.fb-tab.focus{background:#fff;color:#000}' +
     '.fb-view{position:absolute;left:0;width:100%;overflow:hidden}' +
     '.fb-track{position:absolute;left:0;top:0;width:100%;transition:transform .18s ease-out}' +
@@ -46,8 +47,8 @@
     '.fb-side{position:absolute;right:0;top:0;bottom:0;width:30vw;box-sizing:border-box;padding:1vh 1vw;background:rgba(25,27,28,.93);font-size:1.15vw}' +
     '.fb-item{display:flex;align-items:center;height:12vh;padding:0 .6vw;border-radius:.6vw}.fb-item.focus{background:rgba(255,255,255,.18)}' +
     '.fb-item .fb-logo{width:9vh;height:9vh;flex-shrink:0;margin-right:1vw;font-size:1.4vw}' +
-    '.fb-text{flex:1;min-width:0;overflow:hidden}.fb-run{white-space:nowrap;overflow:hidden;opacity:.6;margin-top:.3em}' +
-    '.fb-run span{display:inline-block;white-space:pre}.fb-run span.go{animation:fbrun linear infinite}' +
+    '.fb-text{flex:1;min-width:0;overflow:hidden}.fb-run{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.6;margin-top:.3em}' +
+    '.fb-now span.go,.fb-run span.go{display:inline-block;white-space:pre;animation:fbrun linear infinite}' +
     '@keyframes fbrun{from{transform:translateX(0)}to{transform:translateX(-50%)}}';
 
   // ---------- Загрузка ----------
@@ -224,6 +225,21 @@
     return logo;
   }
 
+  // Бегущая строка под курсором, если текст не помещается
+  function marquee(box, on) {
+    var span = box.firstChild;
+    if (!on) {
+      if (span.className) { span.className = ''; span.textContent = span.getAttribute('data-text'); }
+      return;
+    }
+    var text = span.textContent;
+    if (span.className || span.offsetWidth <= box.clientWidth) return;
+    span.setAttribute('data-text', text);
+    span.textContent = text + '      ' + text + '      ';
+    span.style.animationDuration = Math.max(4, Math.round(span.offsetWidth / 140)) + 's';
+    span.className = 'go';
+  }
+
   function need(c, logo) {
     var s = status[c.url];
     if (!busy[c.url] && (!s || Date.now() - s.time > 300000)) queue.push({ c: c, logo: logo });
@@ -256,11 +272,12 @@
     el('div', 'fb-name', tile, c.name);
     var now = programs(c)[0];
     if (now && now.start <= Date.now()) {
-      el('div', 'fb-now', tile, now.title);
+      var line = el('div', 'fb-now', tile);
+      el('span', '', line, now.title);
       el('i', '', el('div', 'fb-bar', tile)).style.width = (Date.now() - now.start) / (now.stop - now.start) * 100 + '%';
-    } else el('div', 'fb-now', tile, epgNote);
+    } else el('span', '', line = el('div', 'fb-now', tile), epgNote);
     tile.onclick = function () { pos = i; zone = 'grid'; press(); };
-    nodes[i] = { tile: tile, logo: logo };
+    nodes[i] = { tile: tile, logo: logo, line: line };
   }
 
   // Полная перерисовка без анимации: смена группы, плейлиста, программы
@@ -280,7 +297,7 @@
     if (!opened) return;
     if (!track) return reset();
     head.innerHTML = '';
-    var menuIcon = '<svg width="1em" height="1em" viewBox="0 0 16 16" stroke="currentColor" stroke-width="2"><path d="M1 3h14M1 8h14M1 13h14"/></svg> ';
+    var menuIcon = '<svg width="1em" height="1em" viewBox="0 0 16 16" stroke="currentColor" stroke-width="2"><path d="M1 3h14M1 8h14M1 13h14"/></svg>';
     var tabs = [lists[active].name].concat(groups);
     var from = zone === 'top' ? Math.max(0, topPos - 3) : Math.max(0, group - 2);
     tabs.forEach(function (name, i) {
@@ -300,7 +317,9 @@
     queue = [];
     for (var i = first; i < last; i++) {
       if (!nodes[i]) makeTile(i);
-      nodes[i].tile.classList.toggle('focus', zone === 'grid' && i === pos);
+      var on = zone === 'grid' && i === pos;
+      nodes[i].tile.classList.toggle('focus', on);
+      marquee(nodes[i].line, on);
       if (i >= firstRow * COLS && i < (firstRow + ROWS) * COLS) need(shown[i], nodes[i].logo);
     }
     track.style.transform = 'translateY(' + (-firstRow * size.row) + 'px)';
@@ -548,15 +567,6 @@
     return p.length ? p.map(function (x) { return time(x.start) + ' ' + x.title; }).join('   •   ') : epgNote;
   }
 
-  // Бегущая строка, только если текст не помещается
-  function run(box) {
-    var span = box.firstChild, text = span.textContent;
-    if (span.offsetWidth <= box.clientWidth) return;
-    span.textContent = text + '      ' + text + '      ';
-    span.style.animationDuration = Math.round(span.offsetWidth / 140) + 's';
-    span.className = 'go';
-  }
-
   function drawSide() {
     side.innerHTML = '';
     queue = [];
@@ -568,7 +578,7 @@
       el('div', 'fb-name', box, (i === playing ? '▶ ' : '') + c.name);
       var line = el('div', 'fb-run', box);
       el('span', '', line, guideLine(c));
-      run(line);
+      marquee(line, i === sidePos);
       item.onclick = function (e) { e.stopPropagation(); closeSide(); play(i); };
       need(c, logo);
     });
