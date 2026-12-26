@@ -453,6 +453,12 @@
 
   // ---------- Плеер ----------
 
+  // Заставка Lampa выключается на время просмотра
+  function screensaver(on) {
+    var saver = Lampa.Screensaver;
+    if (saver && saver.enable && saver.disable) saver[on ? 'enable' : 'disable']();
+  }
+
   function toPlayer() { Lampa.Controller.toggle('fb_player'); }
 
   function time(t) {
@@ -484,6 +490,7 @@
       panel = el('div', 'fb-panel', player);
       player.onclick = menu;
       toPlayer();
+      screensaver(false);
       play(index);
     }
     if (window.Hls) start(); else script(CDN + 'hls.js@1.5.20/dist/hls.min.js', start);
@@ -626,6 +633,7 @@
     clearTimeout(panelTimer);
     player.remove();
     player = video = null;
+    screensaver(true);
     focusScreen();
     build();
   }
