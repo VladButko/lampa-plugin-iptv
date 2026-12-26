@@ -4,7 +4,8 @@
   window.m3u8_iptv_ready = true;
 
   var CDN = 'https://cdn.jsdelivr.net/npm/';
-  var COLS = 6, ROWS = 2;
+  var COLS = 7, ROWS = 3;
+  var track, size = {}, nodes = {}, busy = {}, side = null, sidePos = 0;
   var S = function (k, d) { return Lampa.Storage.get('m3u8_' + k, d); };
   var W = function (k, v) { Lampa.Storage.set('m3u8_' + k, v); };
 
@@ -31,16 +32,23 @@
     '.fb-head{display:flex;flex-wrap:nowrap;overflow:hidden;padding:1.5vw 2vw;height:6vw;box-sizing:border-box}' +
     '.fb-tab{flex-shrink:0;padding:.6em 1.2em;margin-right:.5em;border-radius:2em;background:rgba(255,255,255,.08);white-space:nowrap}' +
     '.fb-tab.on{background:rgba(255,255,255,.28)}.fb-tab.focus{background:#fff;color:#000}' +
-    '.fb-grid{display:flex;flex-wrap:wrap;padding:0 2vw}' +
-    '.fb-tile{width:14vw;margin:0 1vw 1.2vw 0}' +
-    '.fb-logo{width:14vw;height:14vw;box-sizing:border-box;border:.35vw solid #3a3d3f;border-radius:1.2vw;background:#2b2e30;display:flex;align-items:center;justify-content:center;font-size:3.5vw;overflow:hidden}' +
+    '.fb-view{position:absolute;left:0;width:100%;overflow:hidden}' +
+    '.fb-track{position:absolute;left:0;top:0;width:100%;transition:transform .18s ease-out}' +
+    '.fb-tile{position:absolute}' +
+    '.fb-logo{box-sizing:border-box;border:.3vw solid #3a3d3f;border-radius:1vw;background:#2b2e30;display:flex;align-items:center;justify-content:center;font-size:2.5vw;overflow:hidden}' +
     '.fb-logo img{max-width:80%;max-height:80%}' +
     '.fb-logo.ok{border-color:#2ecc57}.fb-logo.off{border-color:#888}' +
-    '.fb-tile.focus .fb-logo{box-shadow:0 0 0 .35vw #fff;transform:scale(1.04)}' +
-    '.fb-name,.fb-now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.35em}.fb-now{opacity:.6;font-size:.9em}' +
+    '.fb-tile.focus .fb-logo{box-shadow:0 0 0 .25vw #fff;transform:scale(1.03)}' +
+    '.fb-name,.fb-now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.25;margin-top:.15em}.fb-now{opacity:.6;font-size:.9em}' +
     '.fb-bar{height:.25vw;background:rgba(255,255,255,.15);margin-top:.35em}.fb-bar i{display:block;height:100%;background:#fff}' +
     '.fb-player{position:fixed;left:0;top:0;width:100%;height:100%;z-index:41;background:#000}.fb-player video{width:100%;height:100%}' +
-    '.fb-panel{position:absolute;left:3vw;right:3vw;bottom:2vw;padding:1.5vw 2vw;border-radius:1vw;background:rgba(20,20,20,.85);font-size:1.4vw;line-height:1.6}';
+    '.fb-panel{position:absolute;left:3vw;right:3vw;bottom:2vw;padding:1.5vw 2vw;border-radius:1vw;background:rgba(20,20,20,.85);font-size:1.4vw;line-height:1.6}' +
+    '.fb-side{position:absolute;right:0;top:0;bottom:0;width:30vw;box-sizing:border-box;padding:1vh 1vw;background:rgba(25,27,28,.93);font-size:1.15vw}' +
+    '.fb-item{display:flex;align-items:center;height:12vh;padding:0 .6vw;border-radius:.6vw}.fb-item.focus{background:rgba(255,255,255,.18)}' +
+    '.fb-item .fb-logo{width:9vh;height:9vh;flex-shrink:0;margin-right:1vw;font-size:1.4vw}' +
+    '.fb-text{flex:1;min-width:0;overflow:hidden}.fb-run{white-space:nowrap;overflow:hidden;opacity:.6;margin-top:.3em}' +
+    '.fb-run span{display:inline-block;white-space:pre}.fb-run span.go{animation:fbrun linear infinite}' +
+    '@keyframes fbrun{from{transform:translateX(0)}to{transform:translateX(-50%)}}';
 
   // ---------- Загрузка ----------
 
@@ -140,12 +148,12 @@
     epgNote = 'Нет программы';
     if (!url) return;
     epgNote = 'Загрузка программы…';
-    function fail() { epgNote = 'Нет программы'; render(); }
+    function fail() { epgNote = 'Нет программы'; reset(); }
     fetch(url, 'arraybuffer', function (buffer) {
       var bytes = new Uint8Array(buffer);
       function read(data) {
         if (id !== loadId) return;
-        try { readGuide(new TextDecoder('utf-8').decode(data)); render(); } catch (e) { fail(); }
+        try { readGuide(new TextDecoder('utf-8').decode(data)); reset(); } catch (e) { fail(); }
       }
       if (bytes[0] !== 31 || bytes[1] !== 139) return read(bytes);
       script(CDN + 'pako@2.1.0/dist/pako_inflate.min.js', function () {
@@ -203,44 +211,99 @@
       return g === '★ Избранное' ? f.indexOf(c.url) >= 0 : c.group === g;
     });
     pos = Math.max(0, Math.min(pos, shown.length - 1));
+    reset();
+  }
+
+  function logoBox(c, parent) {
+    var logo = el('div', 'fb-logo ' + state(c), parent), letters = c.name.slice(0, 2).toUpperCase();
+    if (c.logo) {
+      var img = el('img', '', logo);
+      img.onerror = function () { logo.textContent = letters; };
+      img.src = c.logo;
+    } else logo.textContent = letters;
+    return logo;
+  }
+
+  function need(c, logo) {
+    var s = status[c.url];
+    if (!busy[c.url] && (!s || Date.now() - s.time > 300000)) queue.push({ c: c, logo: logo });
+  }
+
+  // Размеры считаются от экрана, чтобы сетка заполняла его ровно
+  function layout() {
+    var w = root.clientWidth, h = root.clientHeight;
+    size.pad = Math.round(w * 0.02);
+    size.head = Math.round(h * 0.1);
+    size.edge = Math.round(h * 0.01);
+    size.row = Math.floor((h - size.head - size.edge * 2) / ROWS);
+    var text = Math.round(h * 0.056);
+    size.logo = Math.floor(Math.min((w - size.pad * 2 - size.pad * 0.6 * (COLS - 1)) / COLS, size.row - text - size.edge * 1.5));
+    size.gap = (w - size.pad * 2 - size.logo * COLS) / (COLS - 1);
+    root.style.fontSize = Math.round(h * 0.018) + 'px';
+    head.style.height = size.head + 'px';
+    grid.style.top = (size.head - size.edge) + 'px';
+    grid.style.height = (size.row * ROWS + size.edge) + 'px';
+  }
+
+  function makeTile(i) {
+    var c = shown[i];
+    var tile = el('div', 'fb-tile', track);
+    tile.style.width = size.logo + 'px';
+    tile.style.left = (size.pad + (i % COLS) * (size.logo + size.gap)) + 'px';
+    tile.style.top = (size.edge + Math.floor(i / COLS) * size.row) + 'px';
+    var logo = logoBox(c, tile);
+    logo.style.width = logo.style.height = size.logo + 'px';
+    el('div', 'fb-name', tile, c.name);
+    var now = programs(c)[0];
+    if (now && now.start <= Date.now()) {
+      el('div', 'fb-now', tile, now.title);
+      el('i', '', el('div', 'fb-bar', tile)).style.width = (Date.now() - now.start) / (now.stop - now.start) * 100 + '%';
+    } else el('div', 'fb-now', tile, epgNote);
+    tile.onclick = function () { pos = i; zone = 'grid'; press(); };
+    nodes[i] = { tile: tile, logo: logo };
+  }
+
+  // Полная перерисовка без анимации: смена группы, плейлиста, программы
+  function reset() {
+    if (!opened) return;
+    layout();
+    grid.innerHTML = '';
+    nodes = {};
+    track = el('div', 'fb-track', grid);
+    track.style.transition = 'none';
     render();
+    track.offsetHeight;
+    track.style.transition = '';
   }
 
   function render() {
     if (!opened) return;
+    if (!track) return reset();
     head.innerHTML = '';
-    var tabs = ['☰ ' + lists[active].name].concat(groups), row = Math.floor(pos / COLS);
+    var menuIcon = '<svg width="1em" height="1em" viewBox="0 0 16 16" stroke="currentColor" stroke-width="2"><path d="M1 3h14M1 8h14M1 13h14"/></svg> ';
+    var tabs = [lists[active].name].concat(groups);
     var from = zone === 'top' ? Math.max(0, topPos - 3) : Math.max(0, group - 2);
     tabs.forEach(function (name, i) {
       if (i && i < from) return;
       var tab = el('div', 'fb-tab' + (i === group + 1 ? ' on' : '') + (zone === 'top' && i === topPos ? ' focus' : ''), head, name);
+      if (!i) tab.innerHTML = menuIcon + tab.innerHTML;
       tab.onclick = function () { topPos = i; zone = 'top'; press(); };
     });
 
+    var row = Math.floor(pos / COLS);
     if (row < firstRow) firstRow = row;
     if (row >= firstRow + ROWS) firstRow = row - ROWS + 1;
-    grid.innerHTML = '';
-    queue = [];
-    shown.slice(firstRow * COLS, (firstRow + ROWS) * COLS).forEach(function (c, n) {
-      var i = firstRow * COLS + n;
-      var tile = el('div', 'fb-tile' + (zone === 'grid' && i === pos ? ' focus' : ''), grid);
-      var logo = el('div', 'fb-logo ' + state(c), tile);
-      var letters = c.name.slice(0, 2).toUpperCase();
-      if (c.logo) {
-        var img = el('img', '', logo);
-        img.onerror = function () { logo.textContent = letters; };
-        img.src = c.logo;
-      } else logo.textContent = letters;
-      el('div', 'fb-name', tile, c.name);
-      var now = programs(c)[0];
-      if (now && now.start <= Date.now()) {
-        el('div', 'fb-now', tile, now.title);
-        el('i', '', el('div', 'fb-bar', tile)).style.width = (Date.now() - now.start) / (now.stop - now.start) * 100 + '%';
-      } else el('div', 'fb-now', tile, epgNote);
-      tile.onclick = function () { pos = i; zone = 'grid'; press(); };
-      var s = status[c.url];
-      if (!s || Date.now() - s.time > 300000) queue.push({ c: c, logo: logo });
+    var first = Math.max(0, firstRow - 1) * COLS, last = Math.min(shown.length, (firstRow + ROWS + 1) * COLS);
+    Object.keys(nodes).forEach(function (k) {
+      if (k < first - COLS || k >= last + COLS) { nodes[k].tile.remove(); delete nodes[k]; }
     });
+    queue = [];
+    for (var i = first; i < last; i++) {
+      if (!nodes[i]) makeTile(i);
+      nodes[i].tile.classList.toggle('focus', zone === 'grid' && i === pos);
+      if (i >= firstRow * COLS && i < (firstRow + ROWS) * COLS) need(shown[i], nodes[i].logo);
+    }
+    track.style.transform = 'translateY(' + (-firstRow * size.row) + 'px)';
     check();
   }
 
@@ -252,17 +315,22 @@
   }
 
   function check() {
-    while (opened && !player && running < 2 && queue.length) (function (job) {
+    while (opened && (!player || side) && running < (side ? 1 : 2) && queue.length) (function (job) {
       var x = new XMLHttpRequest(), done = false;
       running++;
+      busy[job.c.url] = true;
       function finish(ok) {
         if (done) return;
         done = true;
         running--;
+        delete busy[job.c.url];
         checks.splice(checks.indexOf(x), 1);
         if (ok !== null) {
           status[job.c.url] = { ok: ok, time: Date.now() };
-          job.logo.className = 'fb-logo ' + state(job.c);
+          job.logo.classList.remove('ok', 'off');
+          job.logo.classList.add(state(job.c));
+          // Список мог перерисоваться, пока шла проверка
+          if (side && !document.body.contains(job.logo)) drawSide();
         }
         x.abort();
         check();
@@ -386,7 +454,7 @@
 
   function openPlayer(index) {
     checks.slice().forEach(function (x) { x.abort(); });
-    checks = []; running = 0; queue = [];
+    checks = []; running = 0; queue = []; busy = {};
     playList = shown;
     function start() {
       if (!opened || player) return;
@@ -475,10 +543,58 @@
     }, toPlayer);
   }
 
+  function guideLine(c) {
+    var p = programs(c).slice(0, 4);
+    return p.length ? p.map(function (x) { return time(x.start) + ' ' + x.title; }).join('   •   ') : epgNote;
+  }
+
+  // Бегущая строка, только если текст не помещается
+  function run(box) {
+    var span = box.firstChild, text = span.textContent;
+    if (span.offsetWidth <= box.clientWidth) return;
+    span.textContent = text + '      ' + text + '      ';
+    span.style.animationDuration = Math.round(span.offsetWidth / 140) + 's';
+    span.className = 'go';
+  }
+
+  function drawSide() {
+    side.innerHTML = '';
+    queue = [];
+    var from = Math.max(0, Math.min(sidePos - 3, playList.length - 8));
+    playList.slice(from, from + 8).forEach(function (c, n) {
+      var i = from + n;
+      var item = el('div', 'fb-item' + (i === sidePos ? ' focus' : ''), side);
+      var logo = logoBox(c, item), box = el('div', 'fb-text', item);
+      el('div', 'fb-name', box, (i === playing ? '▶ ' : '') + c.name);
+      var line = el('div', 'fb-run', box);
+      el('span', '', line, guideLine(c));
+      run(line);
+      item.onclick = function (e) { e.stopPropagation(); closeSide(); play(i); };
+      need(c, logo);
+    });
+    check();
+  }
+
   function channelMenu() {
-    select('Каналы', playList.map(function (c, i) {
-      return { title: (i === playing ? '✓ ' : '') + c.name, subtitle: (programs(c)[0] || {}).title, index: i };
-    }), function (a) { toPlayer(); play(a.index); }, toPlayer);
+    if (side) return;
+    clearTimeout(panelTimer);
+    panel.style.display = 'none';
+    side = el('div', 'fb-side', player);
+    sidePos = playing;
+    drawSide();
+  }
+
+  function closeSide() {
+    if (!side) return;
+    side.remove();
+    side = null;
+    queue = [];
+  }
+
+  function step(d) {
+    if (!side) return play(playing - d);
+    sidePos = (sidePos + d + playList.length) % playList.length;
+    drawSide();
   }
 
   function menu() {
@@ -492,6 +608,7 @@
   }
 
   function closePlayer() {
+    closeSide();
     stop();
     clearTimeout(panelTimer);
     player.remove();
@@ -507,7 +624,7 @@
     opened = true;
     root = el('div', 'fb', document.body);
     head = el('div', 'fb-head', root);
-    grid = el('div', 'fb-grid', root);
+    grid = el('div', 'fb-view', root);
     zone = 'grid';
     Lampa.Controller.add('fb_screen', {
       toggle: function () {},
@@ -517,13 +634,17 @@
     });
     Lampa.Controller.add('fb_player', {
       toggle: function () {},
-      up: function () { play(playing + 1); }, down: function () { play(playing - 1); },
-      left: channelMenu, right: audioMenu,
-      enter: function () { if (panel.style.display === 'none') info(); else menu(); },
-      back: closePlayer
+      up: function () { step(-1); }, down: function () { step(1); },
+      left: channelMenu, right: function () { if (side) closeSide(); else audioMenu(); },
+      enter: function () {
+        if (side) { closeSide(); play(sidePos); }
+        else if (panel.style.display === 'none') info();
+        else menu();
+      },
+      back: function () { if (side) closeSide(); else closePlayer(); }
     });
     focusScreen();
-    ticker = setInterval(function () { if (!player) render(); }, 60000);
+    ticker = setInterval(function () { if (!player) reset(); else if (side) drawSide(); }, 60000);
 
     lists = S('lists', []);
     if (!lists.length) {
@@ -539,9 +660,9 @@
     loadId++;
     clearInterval(ticker);
     checks.slice().forEach(function (x) { x.abort(); });
-    checks = []; running = 0; queue = [];
+    checks = []; running = 0; queue = []; busy = {};
     root.remove();
-    root = null;
+    root = track = null;
     Lampa.Controller.toggle(returnTo);
   }
 
